@@ -84,6 +84,13 @@ echo "Fonts"
 if command -v brew >/dev/null; then
   if brew list --cask font-ubuntu-mono >/dev/null 2>&1; then step "ok      font-ubuntu-mono"
   else step "install font-ubuntu-mono (brew)"; run brew install --cask font-ubuntu-mono; fi
+  # macOS ignores quarantined font files: the font is "installed" but no app
+  # can see it, and Ghostty silently falls back to another font.
+  for f in "$HOME"/Library/Fonts/UbuntuMono-*.ttf; do
+    if [[ -f $f ]] && xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then
+      step "unquarantine $(basename "$f")"; run xattr -d com.apple.quarantine "$f"
+    fi
+  done
 else
   step "skip    Homebrew not found; install the Ubuntu Mono font manually"
 fi

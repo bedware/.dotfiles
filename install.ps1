@@ -4,6 +4,8 @@
 Installs terminal configs (Ghostty, herdr) from this repo on Windows.
 
 .DESCRIPTION
+Fonts:   downloads Ubuntu Mono (used by Ghostty) and installs it for the current
+         user: %LOCALAPPDATA%\Microsoft\Windows\Fonts + HKCU font registry.
 Ghostty: symlinks %LOCALAPPDATA%\ghostty\config.ghostty -> ghostty\windows.ghostty
          and shared.ghostty -> ghostty\shared.ghostty (windows.ghostty includes it).
 herdr:   TOML has no includes, so %APPDATA%\herdr\config.toml is GENERATED from
@@ -83,6 +85,73 @@ function Install-Copy([string]$Path, [string]$Source) {
         [IO.File]::WriteAllText($Path, $content)
     }
 }
+
+# Ubuntu Mono for the current user, no admin needed. Same files Homebrew's
+# font-ubuntu-mono cask installs on macOS (google/fonts), pinned to a commit
+# and checked by SHA-256. A per-user font is only visible once it is listed in
+# HKCU\...\Fonts: copying the file alone is not enough, and Ghostty would
+# silently fall back to another font.
+function Install-Fonts {
+    $base = 'https://raw.githubusercontent.com/google/fonts/79132b42557cd4a2e1c222b2c79e2afd69a5206b/ufl/ubuntumono'
+    $fonts = @(
+        @{ File = 'UbuntuMono-Regular.ttf';    Name = 'Ubuntu Mono (TrueType)';             Sha = 'b35dd9d2131d5d83a9b87fe9ad22c6288fa3d17688d43302c14da29812417d63' }
+        @{ File = 'UbuntuMono-Bold.ttf';       Name = 'Ubuntu Mono Bold (TrueType)';        Sha = '11f15c3a6bbd998a8695fdefb3475931c3789aa035d7546f2efe78e83b352f6b' }
+        @{ File = 'UbuntuMono-Italic.ttf';     Name = 'Ubuntu Mono Italic (TrueType)';      Sha = '960b2bc286c2ff7d49073303858c65e1fc9013c17a971b61123b02c39454ef75' }
+        @{ File = 'UbuntuMono-BoldItalic.ttf'; Name = 'Ubuntu Mono Bold Italic (TrueType)'; Sha = 'bd255784bb87b5c41513a12a86f0f9cf061bce4e8256d3bfe7234611002e8f48' }
+    )
+    $userDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+    $userKey = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+    $machineKey = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Fonts'
+    $added = 0
+
+    foreach ($f in $fonts) {
+        # Installed for everyone (e.g. by hand via "Install for all users")?
+        $machine = (Get-ItemProperty -LiteralPath $machineKey -Name $f.Name -ErrorAction SilentlyContinue).($f.Name)
+        if ($machine) { Write-Step "ok      $($f.File) (all users)"; continue }
+
+        $path = Join-Path $userDir $f.File
+        $registered = (Get-ItemProperty -LiteralPath $userKey -Name $f.Name -ErrorAction SilentlyContinue).($f.Name)
+        $fileOk = (Test-Path -LiteralPath $path) -and ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $f.Sha)
+        if ($fileOk -and $registered -eq $path) { Write-Step "ok      $($f.File)"; continue }
+
+        Write-Step "install $path"
+        if ($DryRun) { continue }
+        New-Item -ItemType Directory -Force -Path $userDir | Out-Null
+        if (-not $fileOk) {
+            $tmp = Join-Path ([IO.Path]::GetTempPath()) "dotfiles-$Stamp-$($f.File)"
+            try {
+                Invoke-WebRequest -Uri "$base/$($f.File)" -OutFile $tmp -UseBasicParsing
+                $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+                if ($hash -ne $f.Sha) { throw "$($f.File): SHA-256 mismatch (got $hash); refusing to install it." }
+                Copy-Item -LiteralPath $tmp -Destination $path -Force
+            } finally {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Test-Path -LiteralPath $userKey)) { New-Item -Path $userKey | Out-Null }
+        Set-ItemProperty -LiteralPath $userKey -Name $f.Name -Value $path
+        $added++
+    }
+
+    if ($added -gt 0) {
+        # Load the fonts into this session and tell running apps, so no sign-out is needed.
+        if (-not ('Dotfiles.FontApi' -as [type])) { Add-Type -Namespace Dotfiles -Name FontApi -MemberDefinition @'
+[DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern int AddFontResourceW(string file);
+[DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+'@ }
+        foreach ($f in $fonts) {
+            $path = Join-Path $userDir $f.File
+            if (Test-Path -LiteralPath $path) { [void][Dotfiles.FontApi]::AddFontResourceW($path) }
+        }
+        $r = [UIntPtr]::Zero
+        # HWND_BROADCAST, WM_FONTCHANGE, SMTO_ABORTIFHUNG
+        [void][Dotfiles.FontApi]::SendMessageTimeoutW([IntPtr]0xffff, 0x001D, [UIntPtr]::Zero, [IntPtr]::Zero, 0x0002, 1000, [ref]$r)
+        Write-Step 'fonts registered; restart Ghostty to pick them up'
+    }
+}
+
+Write-Host 'Fonts'
+Install-Fonts
 
 Write-Host 'Ghostty'
 $ghosttyDir = Join-Path $env:LOCALAPPDATA 'ghostty'
